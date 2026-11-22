@@ -73,6 +73,17 @@
         return FOTOS_PERSONAJE[nombreLimpio] || null;
     }
 
+    // ---------- jugador en un minijuego (blackjack / ruleta): su webcam muestra un GIF ----------
+    // La sala avisa con setJuegoWebcam('blackjack' | 'roulette' | '') al sentarse / levantarse de la mesa.
+    // El valor se guarda en Firebase en  jugadores/<id>/juego  (el mismo sitio de donde ya se lee la vida),
+    // así lo ven todos los que estén en la sala. Si se cierra la pestaña, Firebase lo borra solo (onDisconnect).
+    const GIF_JUEGOS = {
+        blackjack: "images/blackjack.gif",
+        roulette: "images/roulette.gif"
+    };
+    let miJuego = "";                  // juego en el que está esta pestaña ("" = ninguno)
+    let juegosJugadores = {};          // jugadorId -> juego (de Firebase: jugadores/<id>/juego)
+
     const MAX_RETRIES = 5;
     const RETRY_BASE_DELAY_MS = 2000;
 
@@ -115,10 +126,25 @@
             object-fit:cover;
             background:#000;
         }
+        /* Jugador sentado en blackjack / ruleta: en lugar de su webcam se ve el GIF del juego */
+        .video-game-img{
+            display:none;
+            position:absolute;
+            inset:0;
+            width:100%;
+            height:100%;
+            object-fit:cover;
+            background:#000;
+        }
+        .video-card.jugando video{ display:none; }
+        .video-card.jugando .video-audio-icon{ display:none; }
+        .video-card.jugando .video-fallback-photo{ display:none; }
+        .video-card.jugando .video-game-img{ display:block; }
         .video-card.dead video{ display:none; }
         .video-card.dead .video-audio-icon{ display:none; }
         .video-card.dead .video-fallback-photo{ display:none; }
         .video-card.dead .video-dead-photo{ display:block; }
+        .video-card.dead .video-game-img{ display:none; }
     `;
     document.head.appendChild(estiloAudio);
 
@@ -174,6 +200,53 @@
         card.classList.toggle("dead", estaMuerto(jid));
     }
 
+    // id de jugador tal cual lo usa la base de datos (p. ej. "jugador1278")
+    function getMyRawId() {
+        if (typeof jugadorActual !== "undefined" && jugadorActual &&
+            jugadorActual !== "JUGADOR" && jugadorActual !== "jugadorXXXX") return String(jugadorActual).trim();
+        return String(localStorage.getItem("jugador_activo_global") || "").trim();
+    }
+
+    // Muestra (o quita) el GIF del juego en la tarjeta de webcam de "id" ("local" = yo).
+    function aplicarJuego(id) {
+        const card = document.getElementById("video-card-" + id);
+        if (!card) return;
+        let juego;
+        if (id === "local") {
+            juego = miJuego;                                   // lo mío se ve al instante
+        } else {
+            const jid = peerJid[id];
+            juego = jid ? juegosJugadores[jid] : "";
+        }
+        const ruta = GIF_JUEGOS[juego] || "";
+        card.classList.toggle("jugando", !!ruta);
+        const img = card.querySelector(".video-game-img");
+        if (img && (img.getAttribute("src") || "") !== ruta) {
+            if (ruta) img.setAttribute("src", ruta); else img.removeAttribute("src");
+        }
+    }
+
+    function refrescarJuegos() {
+        document.querySelectorAll(".video-card").forEach(card => {
+            aplicarJuego(card.id.replace("video-card-", ""));
+        });
+    }
+
+    // Guarda en Firebase en qué juego estoy (o lo borra).
+    function guardarMiJuego() {
+        if (!db) return;
+        const id = getMyRawId();
+        if (!id) return;
+        const ref = db.ref("jugadores/" + id + "/juego");
+        if (miJuego) {
+            ref.onDisconnect().remove().catch(() => {});
+            ref.set(miJuego).catch(e => console.warn("[webcams] no se pudo guardar el juego en Firebase:", e && e.message));
+        } else {
+            ref.remove().catch(e => console.warn("[webcams] no se pudo borrar el juego en Firebase:", e && e.message));
+            ref.onDisconnect().cancel().catch(() => {});
+        }
+    }
+
     function refrescarMuertes() {
         document.querySelectorAll(".video-card").forEach(card => {
             aplicarEstadoMuerte(card.id.replace("video-card-", ""));
@@ -202,7 +275,7 @@
             card = document.createElement("div");
             card.className = "video-card";
             card.id = "video-card-" + id;
-            card.innerHTML = '<video autoplay playsinline></video><img class="video-fallback-photo" alt=""><img class="video-dead-photo" src="images/muerto.jpg" alt=""><div class="video-name"></div><div class="video-audio-icon">🎤</div>';
+            card.innerHTML = '<video autoplay playsinline></video><img class="video-fallback-photo" alt=""><img class="video-dead-photo" src="images/muerto.jpg" alt=""><img class="video-game-img" alt=""><div class="video-name"></div><div class="video-audio-icon">🎤</div>';
             grid.appendChild(card);
         }
         const video = card.querySelector("video");
@@ -222,6 +295,7 @@
         if (fotoImg) fotoImg.src = foto || "";
 
         aplicarEstadoMuerte(id);
+        aplicarJuego(id);
         updatePlayerCount();
     }
 
@@ -292,13 +366,84 @@
         wireUpCall(call, callerId);
     }
 
+    // ---------- sonido de puerta cuando alguien entra o sale de la sala ----------
+    // Lo oyen los que YA están en la sala (no el que entra). Se dispara con la presencia de Firebase,
+    // así que suena al instante, sin esperar a que la persona hable o a que llegue su vídeo.
+    const SONIDO_PUERTA_ENTRA = "audio/opendoor.mp3";      // al entrar alguien   ("" = en silencio)
+    const SONIDO_PUERTA_SALE  = "audio/opendoor.mp3";      // al irse alguien     ("" = en silencio)
+    const VOLUMEN_PUERTA      = 0.17;                       // 0 a 1: volumen general (más bajo = más lejos)
+    const LEJANIA_ECO         = 0.6;                        // 0 a 1: cuánto eco/reverberación de sala grande se mezcla (0 = sin eco)
+    const LEJANIA_ECO_SEG     = 1.4;                        // duración de esa reverberación, en segundos
+    let presenciaInicial = true;   // true hasta recibir a los que YA estaban: al entrar no suena una puerta por cada uno
+
+    // Efecto de lejanía con Web Audio: solo eco (reverberación) + volumen bajo; el sonido no se amortigua.
+    let ctxPuerta = null, impulsoPuerta = null;
+    const bufferesPuerta = {};
+    function contextoPuerta() {
+        if (!ctxPuerta) {
+            const AC = window.AudioContext || window.webkitAudioContext;
+            if (!AC) return null;
+            ctxPuerta = new AC();
+        }
+        return ctxPuerta;
+    }
+    function crearImpulso(ctx) {                              // reverberación sintética (ruido que se apaga), no necesita archivo
+        const n = Math.floor(ctx.sampleRate * LEJANIA_ECO_SEG);
+        const buf = ctx.createBuffer(2, n, ctx.sampleRate);
+        for (let c = 0; c < 2; c++) {
+            const d = buf.getChannelData(c);
+            for (let i = 0; i < n; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / n, 2.5);
+        }
+        return buf;
+    }
+    function cargarBufferPuerta(ctx, archivo) {
+        if (!bufferesPuerta[archivo]) {
+            bufferesPuerta[archivo] = fetch(archivo)
+                .then(r => { if (!r.ok) throw new Error("HTTP " + r.status); return r.arrayBuffer(); })
+                .then(ab => new Promise((ok, ko) => ctx.decodeAudioData(ab, ok, ko)));
+        }
+        return bufferesPuerta[archivo];
+    }
+    function sonarPuertaSimple(archivo) {                     // plan B (sin efecto): mismo sonido, solo más bajito
+        try {
+            const a = new Audio(archivo);
+            a.volume = Math.min(1, VOLUMEN_PUERTA);
+            const p = a.play();
+            if (p && p.catch) p.catch(() => {});
+        } catch (_) {}
+    }
+    function sonarPuerta(archivo) {
+        if (!archivo || presenciaInicial || destroyed) return;
+        const ctx = contextoPuerta();
+        if (!ctx) { sonarPuertaSimple(archivo); return; }
+        // Si el navegador tiene el audio en pausa (aún no ha habido interacción), se intenta reanudar un instante; si no se puede, no suena.
+        const listo = ctx.state === "running"
+            ? Promise.resolve(true)
+            : Promise.race([ctx.resume().catch(() => {}), new Promise(r => setTimeout(r, 300))]).then(() => ctx.state === "running");
+        Promise.all([listo, cargarBufferPuerta(ctx, archivo)]).then(([ok, buf]) => {
+            if (!ok || destroyed) return;
+            if (!impulsoPuerta) impulsoPuerta = crearImpulso(ctx);
+            const src = ctx.createBufferSource(); src.buffer = buf;
+            const seco = ctx.createGain(); seco.gain.value = VOLUMEN_PUERTA;
+            src.connect(seco); seco.connect(ctx.destination);
+            if (LEJANIA_ECO > 0) {
+                const eco = ctx.createConvolver(); eco.buffer = impulsoPuerta;
+                const mezcla = ctx.createGain(); mezcla.gain.value = VOLUMEN_PUERTA * LEJANIA_ECO;
+                src.connect(eco); eco.connect(mezcla); mezcla.connect(ctx.destination);
+            }
+            src.start();
+        }).catch(() => sonarPuertaSimple(archivo));          // si falla la carga o el efecto, suena igual (sin efecto)
+    }
+
     // ---------- eventos de presencia (Firebase) ----------
     function handlePeerJoined(id, data) {
         if (!peer || id === peer.id) return;
+        sonarPuerta(SONIDO_PUERTA_ENTRA);
         peerNames[id] = (data && data.name) || "Jugador";
         peerCamOff[id] = !!(data && data.camOff);
         peerJid[id] = String((data && data.jid) || "").toLowerCase().trim();
         aplicarEstadoMuerte(id);
+        aplicarJuego(id);
         retryCount.set(id, 0);
         if (shouldICall(id)) callPeer(id);
         // Si no me toca llamar, simplemente espero su llamada (peer.on("call")).
@@ -322,10 +467,12 @@
             if (fotoImg && foto) fotoImg.src = foto;
         }
         aplicarEstadoMuerte(id);
+        aplicarJuego(id);
     }
 
     function handlePeerLeft(id) {
         if (!peer || id === peer.id) return;
+        sonarPuerta(SONIDO_PUERTA_SALE);
         delete peerNames[id];
         delete peerCamOff[id];
         delete peerJid[id];
@@ -359,16 +506,26 @@
         roomRef.on("child_added", snap => handlePeerJoined(snap.key, snap.val()));
         roomRef.on("child_changed", snap => handlePeerChanged(snap.key, snap.val()));
         roomRef.on("child_removed", snap => handlePeerLeft(snap.key));
+        // Firebase entrega primero child_added de los que ya estaban y después 'value': a partir de ahí, cada entrada es nueva.
+        roomRef.once("value", () => { presenciaInicial = false; });
+
+        if (miJuego) guardarMiJuego();      // por si me senté a una mesa antes de que la presencia estuviera lista
 
         // Vida de todos los jugadores en tiempo real: vida 0 -> tarjeta "muerta"; si recupera vida, vuelve a la normalidad.
         db.ref("jugadores").on("value", snap => {
             const todos = snap.val() || {};
             const vidas = {};
+            const juegos = {};
             Object.keys(todos).forEach(k => {
-                if (todos[k] && typeof todos[k] === "object") vidas[String(k).toLowerCase().trim()] = todos[k].vida;
+                if (todos[k] && typeof todos[k] === "object") {
+                    vidas[String(k).toLowerCase().trim()] = todos[k].vida;
+                    juegos[String(k).toLowerCase().trim()] = String(todos[k].juego || "");
+                }
             });
             vidasJugadores = vidas;
+            juegosJugadores = juegos;
             refrescarMuertes();
+            refrescarJuegos();
         });
 
         setVideoStatus("Sala activa", true);
@@ -507,6 +664,12 @@
     window.iniciarVideollamada = iniciarVideollamada;
     window.toggleMicrofono = toggleMicrofono;
     window.toggleCamara = toggleCamara;
+    // La sala la llama al sentarse / levantarse de una mesa: 'blackjack', 'roulette' o '' (ninguno).
+    window.setJuegoWebcam = function (juego) {
+        miJuego = GIF_JUEGOS[juego] ? juego : "";
+        aplicarJuego("local");
+        guardarMiJuego();
+    };
 
     iniciarVideollamada();
 })();
